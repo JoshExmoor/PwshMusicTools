@@ -33,6 +33,8 @@
         'Update-M3UPath'
         'Invoke-IncomingMusic'
         'Invoke-MusicIngest'
+        'Find-AlbumMatch'
+        'Invoke-AlbumMatchPlan'
         'Sync-SongFiles'
         'Sync-SongTags'
         'Sync-SongDirectories'

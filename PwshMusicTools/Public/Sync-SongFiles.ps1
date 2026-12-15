@@ -44,6 +44,22 @@ function Sync-SongFiles {
         less similar than the threshold, so a shifted track listing is flagged rather
         than silently renamed to the wrong song. Set to 0 to disable the check.
 
+    .PARAMETER DiscAware
+        Pair files on a disc-aware track key. '1-01' is read as 101, and a folder
+        numbered 101, 102, ... (a single disc 1 written with a disc prefix) is
+        paired with a plain 01, 02, ... folder using the track part of the number.
+        The title check also ignores accents and bracketed tags. A multi-disc
+        folder (101, 102, 201, ...) against a flat plain folder is not paired.
+        Without this switch 101 and 01 are different tracks and are skipped.
+
+    .PARAMETER TitleFallback
+        After pairing by track number, pair the remaining files whose normalised
+        titles (case, accents, punctuation and bracketed tags ignored) are equal,
+        unique among the unpaired files on both sides, and at least
+        -TitleMatchThreshold similar. This handles folders whose track numbers
+        differ. Skip warnings for these files are shown only if no title pair is
+        found.
+
     .EXAMPLE
         Sync-SongFiles -RenameDir 'D:\MP3\Album' -ReferenceDir 'D:\FLAC\Album' -WhatIf
 
@@ -60,6 +76,18 @@ function Sync-SongFiles {
         Renames the FLAC files to match the MP3 base names while keeping the .flac
         extension (e.g. "1 track.flac" -> "01 Track.flac" when the reference is
         "01 Track.mp3").
+
+    .EXAMPLE
+        Sync-SongFiles -RenameDir 'D:\FLAC\Album' -ReferenceDir 'D:\MP3\Album' -IgnoreExtension -DiscAware
+
+        Pairs "101 - Song.flac" with "01 - Song.mp3" (and "1-01 - Song.flac" with
+        "01 - Song.mp3"), then renames the FLAC file to the MP3 base name.
+
+    .EXAMPLE
+        Sync-SongFiles -RenameDir 'D:\FLAC\Album' -ReferenceDir 'D:\MP3\Album' -IgnoreExtension -TitleFallback -WhatIf
+
+        Also previews renames for files whose track numbers differ but whose titles
+        match uniquely (e.g. "05 - Alpha.flac" against "06 - Alpha.mp3").
     #>
     [CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'High')]
     Param(
@@ -81,7 +109,13 @@ function Sync-SongFiles {
 
         [Parameter(Mandatory = $false)]
         [ValidateRange(0.0, 1.0)]
-        [double]$TitleMatchThreshold = 0.6
+        [double]$TitleMatchThreshold = 0.6,
+
+        [Parameter(Mandatory = $false)]
+        [Switch]$DiscAware,
+
+        [Parameter(Mandatory = $false)]
+        [Switch]$TitleFallback
     )
 
     Set-StrictMode -Version Latest
@@ -127,10 +161,37 @@ function Sync-SongFiles {
         Write-Warning ("Reference Folder: {0}" -f $ReferenceDir)
     }
 
+    # Pairing key per file (FullName -> key). By default this is the leading track
+    # number. With -DiscAware it comes from Get-TrackInfo ('1-01' -> 101) and a
+    # single-disc-prefixed side (101, 102, ...) is reduced to its track part when
+    # the other side is plain numbering.
+    $RenKey = @{}
+    $RefKey = @{}
+    if ($DiscAware) {
+        foreach ($f in $ToRename) { $RenKey[$f.FullName] = (Get-TrackInfo -Name $f.Name).Value }
+        foreach ($f in $Reference) { $RefKey[$f.FullName] = (Get-TrackInfo -Name $f.Name).Value }
+        $renNums = [int[]]@($ToRename | ForEach-Object { $RenKey[$_.FullName] } | Where-Object { $null -ne $_ })
+        $refNums = [int[]]@($Reference | ForEach-Object { $RefKey[$_.FullName] } | Where-Object { $null -ne $_ })
+        $renSeq = Test-TrackSequence -Number $renNums
+        $refSeq = Test-TrackSequence -Number $refNums
+        $renSingle = $renSeq.DiscPrefixed -and @($renSeq.Discs).Count -eq 1 -and $renSeq.Discs[0] -eq 1
+        $refSingle = $refSeq.DiscPrefixed -and @($refSeq.Discs).Count -eq 1 -and $refSeq.Discs[0] -eq 1
+        if ($renSingle -and -not $refSeq.DiscPrefixed) {
+            foreach ($f in $ToRename) { if ($null -ne $RenKey[$f.FullName]) { $RenKey[$f.FullName] = $RenKey[$f.FullName] % 100 } }
+        }
+        elseif ($refSingle -and -not $renSeq.DiscPrefixed) {
+            foreach ($f in $Reference) { if ($null -ne $RefKey[$f.FullName]) { $RefKey[$f.FullName] = $RefKey[$f.FullName] % 100 } }
+        }
+    }
+    else {
+        foreach ($f in $ToRename) { $RenKey[$f.FullName] = Get-TrackNumber -Name $f.Name }
+        foreach ($f in $Reference) { $RefKey[$f.FullName] = Get-TrackNumber -Name $f.Name }
+    }
+
     # Index reference files by track number for O(1) lookup and duplicate detection.
     $ReferenceByTrack = @{}
     foreach ($RefFile in $Reference) {
-        $track = Get-TrackNumber -Name $RefFile.Name
+        $track = $RefKey[$RefFile.FullName]
         if ($null -eq $track) { continue }
         if ($ReferenceByTrack.ContainsKey($track)) {
             $ReferenceByTrack[$track] += $RefFile
@@ -145,7 +206,7 @@ function Sync-SongFiles {
     # (two files renamed to the same target name).
     $RenameByTrack = @{}
     foreach ($RenFile in $ToRename) {
-        $track = Get-TrackNumber -Name $RenFile.Name
+        $track = $RenKey[$RenFile.FullName]
         if ($null -eq $track) { continue }
         if ($RenameByTrack.ContainsKey($track)) {
             $RenameByTrack[$track] += $RenFile
@@ -159,8 +220,23 @@ function Sync-SongFiles {
 
     $WarnedDuplicateTracks = @{}
 
+    # With -TitleFallback the skip warnings for unpaired files are held back until
+    # the title pass has had a chance to pair them. $UsedRef records the reference
+    # files consumed by the primary pass.
+    $Deferred = [System.Collections.Generic.List[object]]::new()
+    $UsedRef = @{}
+    $SkipWarn = {
+        param($SkippedFile, $Message)
+        if ($TitleFallback) {
+            $Deferred.Add([pscustomobject]@{ File = $SkippedFile; Message = $Message })
+        }
+        else {
+            Write-Warning $Message
+        }
+    }
+
     $Renames = foreach ($File in $ToRename) {
-        $track = Get-TrackNumber -Name $File.Name
+        $track = $RenKey[$File.FullName]
         if ($null -eq $track) {
             Write-Warning "Could not determine a track number for '$($File.Name)'. Skipping."
             continue
@@ -168,7 +244,11 @@ function Sync-SongFiles {
 
         if ($RenameByTrack[$track].Count -gt 1) {
             # The loop visits each duplicate file, so warn only once per track.
-            if (-not $WarnedDuplicateTracks.ContainsKey($track)) {
+            if ($TitleFallback) {
+                $names = ($RenameByTrack[$track] | ForEach-Object { $_.Name }) -join ', '
+                & $SkipWarn $File "Multiple files in the rename folder share track $track ($names). Skipping this track to avoid renaming them to the same name."
+            }
+            elseif (-not $WarnedDuplicateTracks.ContainsKey($track)) {
                 $names = ($RenameByTrack[$track] | ForEach-Object { $_.Name }) -join ', '
                 Write-Warning "Multiple files in the rename folder share track $track ($names). Skipping this track to avoid renaming them to the same name."
                 $WarnedDuplicateTracks[$track] = $true
@@ -177,7 +257,7 @@ function Sync-SongFiles {
         }
 
         if (-not $ReferenceByTrack.ContainsKey($track)) {
-            Write-Warning "No reference file matches track $track ('$($File.Name)'). Skipping."
+            & $SkipWarn $File "No reference file matches track $track ('$($File.Name)'). Skipping."
             continue
         }
 
@@ -204,14 +284,21 @@ function Sync-SongFiles {
         # too dissimilar, so a shifted listing is flagged rather than mis-renamed.
         # The score is always computed so it can be shown in the preview table; the
         # threshold only governs whether a pair is skipped.
-        $renameTitle = Get-TrackTitle -Name $File.Name
-        $refTitle = Get-TrackTitle -Name $RefFile.Name
+        if ($DiscAware) {
+            $renameTitle = (Get-TrackInfo -Name $File.Name).Title
+            $refTitle = (Get-TrackInfo -Name $RefFile.Name).Title
+        }
+        else {
+            $renameTitle = Get-TrackTitle -Name $File.Name
+            $refTitle = Get-TrackTitle -Name $RefFile.Name
+        }
         $titleScore = Get-StringSimilarity -A $renameTitle -B $refTitle
         if ($TitleMatchThreshold -gt 0 -and $titleScore -lt $TitleMatchThreshold) {
-            Write-Warning ("Title mismatch for track {0} (similarity {1:N2} < {2:N2}): rename '{3}' vs reference '{4}'. Skipping - these may be different releases. Lower -TitleMatchThreshold to override." -f `
+            & $SkipWarn $File ("Title mismatch for track {0} (similarity {1:N2} < {2:N2}): rename '{3}' vs reference '{4}'. Skipping - these may be different releases. Lower -TitleMatchThreshold to override." -f `
                 $track, $titleScore, $TitleMatchThreshold, $File.Name, $RefFile.Name)
             continue
         }
+        $UsedRef[$RefFile.FullName] = $true
 
         # Determine the target name. Normally this is the reference file's full name.
         # With -IgnoreExtension, keep the rename file's own extension and take only
@@ -230,11 +317,76 @@ function Sync-SongFiles {
                 NewName     = $NewName
                 FullPath    = $File.FullName
                 TitleScore  = [Math]::Round($titleScore, 2)
+                PairedBy    = 'Track'
             }
         }
     }
 
     $Renames = @($Renames)
+
+    # --- Title fallback ----------------------------------------------------------
+
+    if ($TitleFallback) {
+        $leftRen = @($Deferred | ForEach-Object { $_.File } | Sort-Object FullName -Unique)
+        $leftRef = @($Reference | Where-Object { -not $UsedRef.ContainsKey($_.FullName) })
+
+        $renInfo = @{}
+        foreach ($f in $leftRen) { $renInfo[$f.FullName] = Get-TrackInfo -Name $f.Name }
+        $refInfo = @{}
+        foreach ($f in $leftRef) { $refInfo[$f.FullName] = Get-TrackInfo -Name $f.Name }
+
+        $renCount = @{}
+        foreach ($i in $renInfo.Values) { $renCount[$i.Key] = 1 + [int]$renCount[$i.Key] }
+        $refCount = @{}
+        foreach ($i in $refInfo.Values) { $refCount[$i.Key] = 1 + [int]$refCount[$i.Key] }
+
+        # Names that planned renames must not collide with: planned targets plus the
+        # current names of files that are not being renamed.
+        $taken = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        $renamingPaths = @{}
+        foreach ($r in $Renames) { [void]$taken.Add($r.NewName); $renamingPaths[$r.FullPath] = $true }
+        foreach ($f in $ToRename) { if (-not $renamingPaths.ContainsKey($f.FullName)) { [void]$taken.Add($f.Name) } }
+
+        $titlePaired = @{}
+        $extra = [System.Collections.Generic.List[object]]::new()
+        foreach ($File in $leftRen) {
+            $ri = $renInfo[$File.FullName]
+            if ($ri.Key -eq '' -or $renCount[$ri.Key] -ne 1 -or $refCount[$ri.Key] -ne 1) { continue }
+            $RefFile = @($leftRef | Where-Object { $refInfo[$_.FullName].Key -eq $ri.Key })[0]
+            if ($File.Extension -ne $RefFile.Extension -and -not $IgnoreExtension) { continue }
+            $titleScore = Get-StringSimilarity -A $ri.Title -B $refInfo[$RefFile.FullName].Title
+            if ($TitleMatchThreshold -gt 0 -and $titleScore -lt $TitleMatchThreshold) { continue }
+
+            if ($IgnoreExtension) {
+                $NewName = [System.IO.Path]::GetFileNameWithoutExtension($RefFile.Name) + $File.Extension
+            }
+            else {
+                $NewName = $RefFile.Name
+            }
+            $titlePaired[$File.FullName] = $true
+            if ($File.Name -ne $NewName) {
+                if ($taken.Contains($NewName)) { continue }
+                [void]$taken.Add($NewName)
+                $extra.Add([PSCustomObject]@{
+                    Track       = $RenKey[$File.FullName]
+                    CurrentName = $File.Name
+                    NewName     = $NewName
+                    FullPath    = $File.FullName
+                    TitleScore  = [Math]::Round($titleScore, 2)
+                    PairedBy    = 'Title'
+                })
+            }
+        }
+        $Renames = @($Renames) + @($extra)
+
+        $warned = @{}
+        foreach ($d in $Deferred) {
+            if ($titlePaired.ContainsKey($d.File.FullName)) { continue }
+            if ($warned.ContainsKey($d.Message)) { continue }
+            $warned[$d.Message] = $true
+            Write-Warning $d.Message
+        }
+    }
 
     # --- Apply the renames -----------------------------------------------------
 
@@ -244,7 +396,12 @@ function Sync-SongFiles {
     }
 
     Write-Host "The following files will be renamed to match the reference folder:"
-    $Renames | Format-Table -Property Track, CurrentName, NewName, TitleScore -AutoSize
+    if ($TitleFallback) {
+        $Renames | Format-Table -Property Track, CurrentName, NewName, TitleScore, PairedBy -AutoSize
+    }
+    else {
+        $Renames | Format-Table -Property Track, CurrentName, NewName, TitleScore -AutoSize
+    }
 
     # Confirm once for the whole batch rather than once per file. ShouldProcess also
     # drives -WhatIf: under -WhatIf it reports the batch and returns $false without
