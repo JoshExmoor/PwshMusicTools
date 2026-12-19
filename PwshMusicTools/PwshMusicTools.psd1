@@ -44,6 +44,7 @@
         'Sync-LyricFiles'
         'Export-AudioIntegrityReport'
         'Find-CoverArt'
+        'Copy-NonFlacFile'
     )
 
     CmdletsToExport   = @()
