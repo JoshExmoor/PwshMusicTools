@@ -23,6 +23,7 @@
     # from Public/, so '*' here surfaces that set without a maintenance burden.
     FunctionsToExport = @(
         'Get-AudioTags'
+        'Update-AudioTag'
         'Test-AudioIntegrity'
         'Find-DirsWithMatchingFiles'
         'Find-MatchingDirectories'

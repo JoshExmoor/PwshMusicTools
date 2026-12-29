@@ -1,0 +1,153 @@
+function Update-AudioTag {
+<#
+.SYNOPSIS
+    Clean up common problems in audio file tags: malformed years, and
+    optionally song ratings.
+
+.DESCRIPTION
+    Update-AudioTag reads the tags of the given audio files (or of the audio
+    files in the given folders) and fixes:
+
+    Years (always)
+        Year and original-year tags that are not a plain four-digit year are
+        rewritten as one. The oldest valid year found in the tag is kept, so
+        '1991/1991', '01-1991', '1991\1991', '1991\\1991', '1979; 2006' and
+        '1991-05-12' all become a single year ('1991', or '1979'). Valid years run
+        from 1000 to next year. A tag holding no valid year at all ('0000', '91',
+        'unknown') is removed. Tags checked:
+          ID3v2 (MP3, and ID3v2 in FLAC/WAV) : TDRC, TYER, TDOR, TORY
+          Xiph (FLAC, Ogg, Opus)             : DATE, YEAR, ORIGINALDATE, ORIGINALYEAR
+          APEv2 (APE, WavPack)               : Year, Original Year
+          WMA                                : WM/Year, WM/OriginalReleaseYear
+          M4A                                : the (c)day atom
+
+    Ratings (-RemoveRating)
+        Song ratings are stripped so the songs become unrated, the same as
+        Invoke-IncomingMusic does by default: ID3v2 POPM and TXXX rating frames
+        (a POPM frame that also holds a play count is kept with rating 0),
+        Xiph/APE RATING and FMPS_RATING fields, WMA WM/SharedUserRating, and the
+        M4A rate atom and ----:com.apple.iTunes:RATING.
+
+    Every file is checked first; then the changes are confirmed once for the
+    whole batch and only files that need a fix are rewritten. Use -WhatIf to see
+    what would change.
+
+    Requires the TagLibSharp library (downloaded and cached on first use, like
+    Get-AudioTags).
+
+.PARAMETER Path
+    Audio files and/or folders. Folders are searched for audio files (only the
+    folder itself unless -Recurse is given). Accepts pipeline input, e.g. from
+    Get-ChildItem.
+
+.PARAMETER Recurse
+    Also search the sub-folders of any folder given in -Path.
+
+.PARAMETER RemoveRating
+    Also strip song ratings.
+
+.OUTPUTS
+    One PSCustomObject per file that needs a fix: Path, Changes (a description
+    of each fix, e.g. "Xiph DATE: '1991/1991' -> '1991'") and Updated ($true once
+    the file was saved; $false under -WhatIf, when declined, or on error).
+
+.EXAMPLE
+    Update-AudioTag -Path 'D:\Music' -Recurse -WhatIf
+
+    Lists every year tag under D:\Music that would be fixed, without changing
+    anything.
+
+.EXAMPLE
+    Update-AudioTag -Path 'D:\Incoming\Album' -RemoveRating
+
+    Fixes the album's year tags and strips its song ratings.
+
+.EXAMPLE
+    Get-ChildItem 'D:\Music' -Recurse -Filter *.flac | Update-AudioTag
+#>
+    [CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'Medium')]
+    param(
+        [Parameter(Mandatory, Position = 0, ValueFromPipeline, ValueFromPipelineByPropertyName)]
+        [Alias('FullName')]
+        [string[]] $Path,
+
+        [switch] $Recurse,
+
+        [switch] $RemoveRating
+    )
+
+    begin {
+        $audioExt = [System.Collections.Generic.HashSet[string]]::new([string[]](Get-AudioExtension), [StringComparer]::OrdinalIgnoreCase)
+        $files = [System.Collections.Generic.List[string]]::new()
+        $seen  = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    }
+
+    process {
+        foreach ($p in $Path) {
+            $item = Get-Item -LiteralPath $p -ErrorAction SilentlyContinue
+            if (-not $item) {
+                Write-Error "Path not found: $p"
+                continue
+            }
+            $candidates = if ($item.PSIsContainer) {
+                Get-ChildItem -LiteralPath $item.FullName -File -Recurse:$Recurse -ErrorAction SilentlyContinue |
+                    Where-Object { $audioExt.Contains($_.Extension) }
+            }
+            else { $item }
+            foreach ($c in $candidates) {
+                if ($seen.Add($c.FullName)) { $files.Add($c.FullName) }
+            }
+        }
+    }
+
+    end {
+        if ($files.Count -eq 0) {
+            Write-Verbose 'Update-AudioTag: no audio files to check.'
+            return
+        }
+
+        Import-TagLibSharp
+
+        # Check every file first (read-only) so the batch is confirmed once.
+        $needed = [System.Collections.Generic.List[object]]::new()
+        foreach ($f in $files) {
+            try { $changes = @(Get-AudioTagUpdate -LiteralPath $f -RemoveRating:$RemoveRating) }
+            catch {
+                Write-Warning "Update-AudioTag: could not read tags of '$f': $($_.Exception.Message)"
+                continue
+            }
+            if ($changes.Count -gt 0) {
+                $needed.Add([PSCustomObject][ordered]@{
+                    Path    = $f
+                    Changes = [object[]]$changes
+                    Updated = $false
+                })
+            }
+        }
+
+        if ($needed.Count -gt 0) {
+            $what = if ($RemoveRating) { 'Fix year tags and remove song ratings' } else { 'Fix year tags' }
+            $target = '{0} of {1} audio file(s)' -f $needed.Count, $files.Count
+            if (Confirm-ShouldProcess -Cmdlet $PSCmdlet -Target $target -Action $what) {
+                foreach ($n in $needed) {
+                    try {
+                        Invoke-AudioTagUpdate -LiteralPath $n.Path -RemoveRating:$RemoveRating | Out-Null
+                        $n.Updated = $true
+                    }
+                    catch { Write-Warning "Update-AudioTag: could not update '$($n.Path)': $($_.Exception.Message)" }
+                }
+            }
+        }
+
+        $needed
+
+        $updated = @($needed | Where-Object { $_.Updated }).Count
+        if ($needed.Count -eq 0) {
+            Write-Host ("Update-AudioTag: checked {0} file(s); nothing to fix." -f $files.Count) -ForegroundColor Green
+        }
+        else {
+            Write-Host ("Update-AudioTag: updated {0} of {1} file(s) needing fixes ({2} checked)." -f $updated, $needed.Count, $files.Count) `
+                -ForegroundColor $(if ($updated -eq $needed.Count) { 'Green' } else { 'Yellow' })
+        }
+    }
+}
