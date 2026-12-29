@@ -70,6 +70,26 @@ function Invoke-IncomingMusic {
         Requires the TagLibSharp library used by Get-AudioTags (downloaded and
         cached on first use).
 
+    Rating removal (on by default; -KeepRatings turns it off)
+        Whenever at least one of the steps above or below is requested, every
+        audio file also has its song rating stripped from its tags so it imports
+        as unrated. Run with no step switch, the command still does nothing.
+        Rating entries removed:
+          * ID3v2 (MP3, and ID3v2 inside FLAC/WAV): POPM (Popularimeter) frames,
+            and TXXX frames named RATING / FMPS_Rating. A POPM frame that also
+            holds a play count is kept with its rating set to 0 (unrated).
+          * Xiph comments (FLAC, Ogg, Opus) and APEv2 (APE, WavPack): RATING,
+            RATING <x>, RATING:<x>, FMPS_RATING* fields.
+          * WMA: WM/SharedUserRating. M4A: the 'rate' atom and
+            ----:com.apple.iTunes:RATING.
+        Files are only rewritten when they hold a rating. All rated files are
+        found first and the removal is confirmed once for the whole batch.
+        Corrupted files (flagged by -AudioIntegrity this run, or carrying the
+        'CORRUPTED ' prefix) are left untouched. The step runs after
+        -CheckTrackNumbering and before the folder-moving steps.
+
+        Requires the TagLibSharp library used by Get-AudioTags.
+
     -OrganizeByArtist
         For every audio folder, read the tags and move the folder under an artist
         folder, based on the album artist. The artist folders are created under
@@ -125,6 +145,9 @@ function Invoke-IncomingMusic {
 .PARAMETER CheckTrackNumbering
     Enable the track-numbering check described above.
 
+.PARAMETER KeepRatings
+    Skip the default rating removal and leave the songs' ratings as they are.
+
 .PARAMETER OrganizeByArtist
     Enable the tag-based folder-reorganization step described above.
 
@@ -147,6 +170,8 @@ function Invoke-IncomingMusic {
       -FlacCheck           : one object (Step 'FlacCheck') with ReportPath, Mode, Scanned,
                              ExitCode, Ran and Opened.
       -CheckTrackNumbering : one object per folder (Step 'CheckTrackNumbering').
+      Rating removal       : one object per rated file (Step 'RemoveRatings') with
+                             Path, Ratings (the entries found) and Removed.
       -OrganizeByArtist    : one object per folder acted on or skipped (Step 'OrganizeByArtist').
 
 .EXAMPLE
@@ -175,7 +200,13 @@ function Invoke-IncomingMusic {
 .EXAMPLE
     Invoke-IncomingMusic -Path 'D:\Incoming' -CheckTrackNumbering
 
-    Reports any album folder with gaps in its track numbering.
+    Reports any album folder with gaps in its track numbering. Song ratings are
+    also stripped (the default).
+
+.EXAMPLE
+    Invoke-IncomingMusic -Path 'D:\Incoming' -OrganizeByArtist -KeepRatings
+
+    Organizes the albums but leaves their song ratings as they are.
 #>
     [CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'Medium')]
     param(
@@ -193,6 +224,8 @@ function Invoke-IncomingMusic {
         [string] $FlacCheckReportPath,
 
         [switch] $CheckTrackNumbering,
+
+        [switch] $KeepRatings,
 
         [switch] $OrganizeByArtist,
 
@@ -460,6 +493,68 @@ function Invoke-IncomingMusic {
             }
             else {
                 Write-Host ("Track numbering: {0} folder(s) with gaps or missing numbers." -f $incomplete.Count) -ForegroundColor Yellow
+            }
+        }
+
+        # =====================================================================
+        # Step 2b: rating removal (default; -KeepRatings skips it). Edits tags
+        # in place, so it runs before the folder-moving steps.
+        # =====================================================================
+        if (-not $KeepRatings) {
+            $ratingFiles = @(foreach ($dirPath in (& $getAudioDirs)) {
+                $dirKey = $dirPath.TrimEnd('\', '/')
+                $flaggedHere = @(if ($corruptDirs.ContainsKey($dirKey)) { $corruptDirs[$dirKey] | ForEach-Object { $_.File } })
+                # Leave corrupted files alone: flagged this run or by an earlier one.
+                Get-ChildItem -LiteralPath $dirPath -File -ErrorAction SilentlyContinue |
+                    Where-Object {
+                        $_.Extension -match $extRegex -and
+                        -not $_.Name.StartsWith($corruptPrefix) -and
+                        $flaggedHere -notcontains $_.FullName
+                    }
+            })
+
+            $rated = [System.Collections.Generic.List[object]]::new()
+            if ($ratingFiles.Count -gt 0) {
+                Import-TagLibSharp
+
+                # Find every rated file first (read-only) so the removal is
+                # confirmed once for the whole batch.
+                foreach ($f in $ratingFiles) {
+                    try { $found = @(Get-AudioFileRating -LiteralPath $f.FullName) }
+                    catch {
+                        Write-Warning "Ratings: could not read tags of '$($f.FullName)': $($_.Exception.Message)"
+                        continue
+                    }
+                    if ($found.Count -gt 0) {
+                        $rated.Add([PSCustomObject][ordered]@{
+                            Step    = 'RemoveRatings'
+                            Path    = $f.FullName
+                            Ratings = [object[]]$found
+                            Removed = $false
+                        })
+                    }
+                }
+            }
+
+            if ($rated.Count -gt 0 -and
+                (Confirm-ShouldProcess -Cmdlet $PSCmdlet -Target ("{0} rated file(s) under '{1}'" -f $rated.Count, $baseRoot) -Action 'Remove song ratings')) {
+                foreach ($r in $rated) {
+                    try {
+                        Clear-AudioFileRating -LiteralPath $r.Path | Out-Null
+                        $r.Removed = $true
+                    }
+                    catch { Write-Warning "Ratings: could not remove ratings from '$($r.Path)': $($_.Exception.Message)" }
+                }
+            }
+
+            $rated
+
+            $removedCount = @($rated | Where-Object { $_.Removed }).Count
+            if ($rated.Count -eq 0) {
+                Write-Host "Ratings: no rated files found." -ForegroundColor Green
+            }
+            else {
+                Write-Host ("Ratings: removed ratings from {0} of {1} rated file(s)." -f $removedCount, $rated.Count) -ForegroundColor $(if ($removedCount -eq $rated.Count) { 'Green' } else { 'Yellow' })
             }
         }
 

@@ -1,6 +1,10 @@
 BeforeAll {
     . $PSScriptRoot/TestHelpers.ps1
     Import-PwshMusicTools
+    # Rating removal runs by default; keep it off TagLib (and the network).
+    Mock -ModuleName PwshMusicTools Import-TagLibSharp { }
+    Mock -ModuleName PwshMusicTools Get-AudioFileRating { }
+    Mock -ModuleName PwshMusicTools Clear-AudioFileRating { }
 
     function New-Album {
         param([string]$Relative, [string[]]$Files = @('01 a.flac', '02 b.flac'))
