@@ -33,12 +33,13 @@ ENCODER tag from the file's tags, which name the software that made it.
 
 Examples:
     python check_ogg.py "E:\\Music"
-    python check_ogg.py "E:\\Music" --csv ogg-report.csv
+    python check_ogg.py "E:\\Music" --csv ogg-report.csv --show-progress
     python check_ogg.py "E:\\Music\\Album\\01 Track.opus"
 """
 import argparse
 import csv
 import os
+import shutil
 import struct
 import sys
 import time
@@ -356,15 +357,63 @@ def check_file(path):
 
 # ------------------------------------------------------------ driver --------
 
-def find_files(paths):
+class Progress:
+    """A status line on stderr, like Write-Progress: redrawn in place on a
+    terminal; when stderr is redirected, a plain line every few seconds."""
+
+    def __init__(self, enabled):
+        self.enabled = enabled
+        self.tty = enabled and sys.stderr.isatty()
+        self.shown = False
+        self.last = 0.0
+
+    def update(self, text, force=False):
+        if not self.enabled:
+            return
+        now = time.perf_counter()
+        if self.tty:
+            if not force and now - self.last < 0.1:
+                return
+            width = max(20, shutil.get_terminal_size((100, 20)).columns - 1)
+            line = text if len(text) <= width else text[:width - 3] + '...'
+            sys.stderr.write('\r' + line.ljust(width))
+            self.shown = True
+        else:
+            if not force and now - self.last < 5:
+                return
+            sys.stderr.write(text + '\n')
+        sys.stderr.flush()
+        self.last = now
+
+    def clear(self):
+        """Remove the status line so other output starts on a clean line."""
+        if self.tty and self.shown:
+            width = max(20, shutil.get_terminal_size((100, 20)).columns - 1)
+            sys.stderr.write('\r' + ' ' * width + '\r')
+            sys.stderr.flush()
+            self.shown = False
+
+
+def clock(seconds):
+    seconds = int(seconds)
+    h, rest = divmod(seconds, 3600)
+    return ('%d:%02d:%02d' % (h, rest // 60, rest % 60)) if h else ('%d:%02d' % (rest // 60, rest % 60))
+
+
+def find_files(paths, progress=None):
     seen, out = set(), []
     for p in paths:
         if os.path.isfile(p):
             candidates = [p]
         elif os.path.isdir(p):
-            candidates = [os.path.join(dp, n) for dp, _, names in os.walk(p) for n in names
-                          if os.path.splitext(n)[1].lower() in OGG_EXT]
+            candidates = []
+            for dp, _, names in os.walk(p):
+                candidates += [os.path.join(dp, n) for n in names if os.path.splitext(n)[1].lower() in OGG_EXT]
+                if progress:
+                    progress.update('Finding Ogg files: %d found, in %s' % (len(out) + len(candidates), dp))
         else:
+            if progress:
+                progress.clear()
             print('Path not found: %s' % p, file=sys.stderr)
             continue
         for c in candidates:
@@ -375,48 +424,74 @@ def find_files(paths):
     return sorted(out, key=str.lower)
 
 
+def report(path, vendor, problems, kinds, rows):
+    """Print one damaged file's problems and record them for the summary/CSV."""
+    print(path)
+    if vendor:
+        print('    made by: %s' % vendor)
+    shown = {}
+    for kind, detail in problems:
+        kinds[kind] = kinds.get(kind, 0) + 1
+        rows.append((path, vendor or '', kind, detail))
+        shown[kind] = shown.get(kind, 0) + 1
+        if shown[kind] <= MAX_LISTED:
+            print('    %-18s %s' % (kind, detail))
+    for kind, count in shown.items():
+        if count > MAX_LISTED:
+            print('    %-18s ... and %d more' % (kind, count - MAX_LISTED))
+    sys.stdout.flush()
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description='Check the structure of Ogg audio files (read-only).')
     ap.add_argument('paths', nargs='+', help='folders (searched with all sub-folders) and/or files')
     ap.add_argument('--csv', metavar='FILE', help='also write one row per problem to a CSV file')
+    ap.add_argument('--show-progress', action='store_true',
+                    help='show a status line: files checked, problems so far, elapsed and remaining time')
     ap.add_argument('-j', '--jobs', type=int, default=1,
                     help='worker processes (default 1; 0 = one per CPU). May help on slow or network drives.')
     args = ap.parse_args(argv)
 
+    progress = Progress(args.show_progress)
     start = time.perf_counter()
-    files = find_files(args.paths)
+    files = find_files(args.paths, progress)
+    total = len(files)
     jobs = args.jobs if args.jobs > 0 else (os.cpu_count() or 1)
-    jobs = max(1, min(jobs, len(files)))
-    if jobs == 1:
-        results = [check_file(f) for f in files]
-    else:
-        with ProcessPoolExecutor(max_workers=jobs) as pool:
-            results = list(pool.map(check_file, files, chunksize=8))
+    jobs = max(1, min(jobs, total))
 
-    bad = errors = 0
-    kinds = {}
-    rows = []
-    for path, vendor, problems, error in results:
-        if error:
-            errors += 1
-            print('ERROR %s\n    %s' % (path, error), file=sys.stderr)
-            continue
-        if not problems:
-            continue
-        bad += 1
-        print(path)
-        if vendor:
-            print('    made by: %s' % vendor)
-        shown = {}
-        for kind, detail in problems:
-            kinds[kind] = kinds.get(kind, 0) + 1
-            rows.append((path, vendor or '', kind, detail))
-            shown[kind] = shown.get(kind, 0) + 1
-            if shown[kind] <= MAX_LISTED:
-                print('    %-18s %s' % (kind, detail))
-        for kind, count in shown.items():
-            if count > MAX_LISTED:
-                print('    %-18s ... and %d more' % (kind, count - MAX_LISTED))
+    bad = errors = done = 0
+    kinds, rows = {}, []
+    check_start = time.perf_counter()
+
+    def status(current, force=False):
+        elapsed = time.perf_counter() - check_start
+        left = (elapsed / done * (total - done)) if done else 0
+        progress.update('Checking Ogg files: %d of %d (%d%%), %d with problems, %d error(s), %s elapsed, ~%s left - %s'
+                        % (done, total, (done * 100 // total) if total else 100, bad, errors,
+                           clock(elapsed), clock(left), os.path.basename(current)), force)
+
+    pool = ProcessPoolExecutor(max_workers=jobs) if jobs > 1 else None
+    try:
+        # Results arrive in order as they are checked, so damaged files are
+        # listed straight away rather than at the end.
+        results = pool.map(check_file, files, chunksize=8) if pool else (check_file(f) for f in files)
+        if files:
+            status(files[0], force=True)
+        for path, vendor, problems, error in results:
+            done += 1
+            if error or problems:
+                progress.clear()
+                if error:
+                    errors += 1
+                    print('ERROR %s\n    %s' % (path, error), file=sys.stderr)
+                else:
+                    bad += 1
+                    report(path, vendor, problems, kinds, rows)
+            status(files[done] if done < total else path, force=bool(error or problems))
+    finally:
+        if pool:
+            pool.shutdown()
+        progress.clear()
 
     if args.csv:
         with open(args.csv, 'w', newline='', encoding='utf-8-sig') as fh:
@@ -425,8 +500,8 @@ def main(argv=None):
             w.writerows(rows)
 
     summary = ', '.join('%s %d' % (k, v) for k, v in sorted(kinds.items()))
-    print('\nChecked %d file(s) in %.1fs. With problems: %d. Errors: %d.%s'
-          % (len(files), time.perf_counter() - start, bad, errors,
+    print('\nChecked %d file(s) in %.1fs: %d OK, %d with problems, %d error(s).%s'
+          % (total, time.perf_counter() - start, total - bad - errors, bad, errors,
              (' Problems: ' + summary + '.') if summary else ''), file=sys.stderr)
     if args.csv:
         print('Report written to %s' % args.csv, file=sys.stderr)
