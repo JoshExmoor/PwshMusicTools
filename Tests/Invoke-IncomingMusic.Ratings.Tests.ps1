@@ -130,15 +130,15 @@ Describe 'Invoke-IncomingMusic rating removal (mocked TagLib)' {
 
     It 'warns and carries on when a file cannot be read or written' {
         Mock -ModuleName PwshMusicTools Get-AudioFileRating { 'Xiph RATING = 80' }
-        Mock -ModuleName PwshMusicTools Clear-AudioFileRating { if ($LiteralPath -like '*01*') { throw 'locked' } }
+        Mock -ModuleName PwshMusicTools Clear-AudioFileRating { if ((Split-Path $LiteralPath -Leaf) -like '01 *') { throw 'locked' } }
 
         $out = @(Invoke-IncomingMusic -Path $root -CheckTrackNumbering -Confirm:$false 3>&1 6>$null)
         $warn = $out | Where-Object { $_ -is [System.Management.Automation.WarningRecord] -and $_.Message -like 'Ratings:*' }
         $r = @($out | Where-Object { $_.PSObject.Properties['Step'] -and $_.Step -eq 'RemoveRatings' })
 
         @($warn).Count | Should -Be 1
-        ($r | Where-Object Path -like '*01*').Removed | Should -BeFalse
-        ($r | Where-Object Path -like '*02*').Removed | Should -BeTrue
+        ($r | Where-Object Path -like '*\01 rated.flac').Removed | Should -BeFalse
+        ($r | Where-Object Path -like '*\02 unrated.flac').Removed | Should -BeTrue
     }
 
     It 'runs before -OrganizeByArtist moves the folder' {
