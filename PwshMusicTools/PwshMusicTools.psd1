@@ -28,6 +28,7 @@
         'Find-DirsWithMatchingFiles'
         'Find-MatchingDirectories'
         'Find-SimilarDirectory'
+        'Find-MixedAudioDirectory'
         'Import-M3U'
         'Export-M3U'
         'Convert-M3UPath'
