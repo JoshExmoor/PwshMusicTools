@@ -102,6 +102,8 @@ function Copy-AudioFileTag {
         finally { $tgt.Dispose() }
     }
     finally { $ref.Dispose() }
+    # Undo TagLib#'s Ogg page bug (see Private/OggLacing.ps1) once the file is closed.
+    Repair-OggPageLacing -LiteralPath $TargetPath | Out-Null
 }
 
 function Get-EmbeddedPicture {

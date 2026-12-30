@@ -141,7 +141,9 @@ function Clear-AudioFileRating {
     try {
         $removed = [object[]](Invoke-AudioRatingEdit -File $f -Remove)
         if ($removed.Count -gt 0) { $f.Save() }
-        return $removed
     }
     finally { $f.Dispose() }
+    # Undo TagLib#'s Ogg page bug (see Private/OggLacing.ps1) once the file is closed.
+    if ($removed.Count -gt 0) { Repair-OggPageLacing -LiteralPath $LiteralPath | Out-Null }
+    return $removed
 }

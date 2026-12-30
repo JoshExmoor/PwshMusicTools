@@ -3,29 +3,43 @@
 BeforeDiscovery {
     $tagLibCached = Test-Path (Join-Path $env:LOCALAPPDATA 'TagLibSharp\TagLibSharp.dll')
     $nextYear = (Get-Date).Year + 1
+    # Expected result for -FixYears, -StripDates, and both: '=' means unchanged,
+    # '(removed)' removes the tag, otherwise the new values joined by ' + '.
+    # update_audio_tag.py's clean_year follows the same rules.
     $yearCases = @(
-        @{ In = @('1991');             Changed = $false; Year = '1991' }
-        @{ In = @('1991/1991');        Changed = $true;  Year = '1991' }
-        @{ In = @('01-1991');          Changed = $true;  Year = '1991' }
-        @{ In = @('1991\1991');        Changed = $true;  Year = '1991' }
-        @{ In = @('1991\\1991');       Changed = $true;  Year = '1991' }
-        @{ In = @('1979; 2006');       Changed = $true;  Year = '1979' }
-        @{ In = @('2006', '1979');     Changed = $true;  Year = '1979' }
-        @{ In = @('1991', '1991');     Changed = $true;  Year = '1991' }
-        @{ In = @('1991-05-12');       Changed = $true;  Year = '1991' }
-        @{ In = @('19910512');         Changed = $true;  Year = '1991' }
-        @{ In = @(' 1991 ');           Changed = $true;  Year = '1991' }
-        @{ In = @('0000');             Changed = $true;  Year = $null }
-        @{ In = @('0000/1991');        Changed = $true;  Year = '1991' }
-        @{ In = @('91');               Changed = $true;  Year = $null }
-        @{ In = @('unknown');          Changed = $true;  Year = $null }
-        @{ In = @('12345');            Changed = $true;  Year = $null }
-        @{ In = @("$($nextYear + 1)"); Changed = $true;  Year = $null }
-        @{ In = @("$nextYear");        Changed = $false; Year = "$nextYear" }
-        @{ In = @('');                 Changed = $false; Year = $null }
+        @{ In = @('1991');                     Fix = '=';          Strip = '=';           Both = '=' }
+        @{ In = @('1991/1991');                Fix = '1991';       Strip = '=';           Both = '1991' }
+        @{ In = @('1991\1991');                Fix = '1991';       Strip = '=';           Both = '1991' }
+        @{ In = @('1991\\1991');               Fix = '1991';       Strip = '=';           Both = '1991' }
+        @{ In = @('1991-1991');                Fix = '1991';       Strip = '=';           Both = '1991' }
+        @{ In = @('1979; 2006');               Fix = '1979';       Strip = '=';           Both = '1979' }
+        @{ In = @('1991, 1993');               Fix = '1991';       Strip = '=';           Both = '1991' }
+        @{ In = @('2006', '1979');             Fix = '1979';       Strip = '=';           Both = '1979' }
+        @{ In = @('1991', '1991');             Fix = '1991';       Strip = '=';           Both = '1991' }
+        @{ In = @(' 1991 ');                   Fix = '1991';       Strip = '=';           Both = '1991' }
+        @{ In = @(' ', '1991');                Fix = '1991';       Strip = '=';           Both = '1991' }
+        @{ In = @('0000');                     Fix = '(removed)';  Strip = '=';           Both = '(removed)' }
+        @{ In = @('0000/1991');                Fix = '1991';       Strip = '=';           Both = '1991' }
+        @{ In = @('91');                       Fix = '(removed)';  Strip = '=';           Both = '(removed)' }
+        @{ In = @('unknown');                  Fix = '(removed)';  Strip = '=';           Both = '(removed)' }
+        @{ In = @('12345');                    Fix = '(removed)';  Strip = '=';           Both = '(removed)' }
+        @{ In = @("$($nextYear + 1)");         Fix = '(removed)';  Strip = '=';           Both = '(removed)' }
+        @{ In = @("$nextYear");                Fix = '=';          Strip = '=';           Both = '=' }
+        @{ In = @('');                         Fix = '=';          Strip = '=';           Both = '=' }
+        @{ In = @('1991-05-12');               Fix = '=';          Strip = '1991';        Both = '1991' }
+        @{ In = @('1991-05-12T10:30');         Fix = '=';          Strip = '1991';        Both = '1991' }
+        @{ In = @('19910512');                 Fix = '=';          Strip = '1991';        Both = '1991' }
+        @{ In = @('1991-05');                  Fix = '=';          Strip = '1991';        Both = '1991' }
+        @{ In = @('01-1991');                  Fix = '=';          Strip = '1991';        Both = '1991' }
+        @{ In = @('05/1991');                  Fix = '=';          Strip = '1991';        Both = '1991' }
+        @{ In = @('12.05.1991');               Fix = '=';          Strip = '1991';        Both = '1991' }
+        @{ In = @('1991/05/12');               Fix = '=';          Strip = '1991';        Both = '1991' }
+        @{ In = @('1991-05-12/1993');          Fix = '1991-05-12'; Strip = '1991/1993';   Both = '1991' }
+        @{ In = @('1991-05-12', '1991-05-12'); Fix = '1991-05-12'; Strip = '1991 + 1991'; Both = '1991' }
+        @{ In = @('0000-00-00');               Fix = '(removed)';  Strip = '=';           Both = '(removed)' }
+        @{ In = @('c. 1991');                  Fix = '=';          Strip = '=';           Both = '=' }
     )
 }
-
 BeforeAll {
     . $PSScriptRoot/TestHelpers.ps1
     Import-PwshMusicTools
@@ -33,14 +47,36 @@ BeforeAll {
 
 Describe 'ConvertTo-TagYear' {
 
-    It 'turns <In> into <Year> (changed: <Changed>)' -ForEach $yearCases {
-        $r = InModuleScope PwshMusicTools -Parameters @{ V = [string[]]$In } { param($V) ConvertTo-TagYear -Value $V }
-        $r.Changed | Should -Be $Changed
-        $r.Year    | Should -Be $Year
+    BeforeAll {
+        function Get-YearResult {
+            param([string[]] $In, [switch] $FixYears, [switch] $StripDates)
+            $r = InModuleScope PwshMusicTools -Parameters @{ V = $In; F = [bool]$FixYears; S = [bool]$StripDates } {
+                param($V, $F, $S) ConvertTo-TagYear -Value $V -FixYears:$F -StripDates:$S
+            }
+            if (-not $r.Changed) { return '=' }
+            if ($null -eq $r.Values) { return '(removed)' }
+            return ($r.Values -join ' + ')
+        }
+    }
+
+    It '-FixYears turns <In> into <Fix>' -ForEach $yearCases {
+        Get-YearResult -In $In -FixYears | Should -Be $Fix
+    }
+
+    It '-StripDates turns <In> into <Strip>' -ForEach $yearCases {
+        Get-YearResult -In $In -StripDates | Should -Be $Strip
+    }
+
+    It 'both switches turn <In> into <Both>' -ForEach $yearCases {
+        Get-YearResult -In $In -FixYears -StripDates | Should -Be $Both
+    }
+
+    It 'changes nothing without a switch' {
+        Get-YearResult -In @('1991/1991') | Should -Be '='
     }
 
     It 'leaves a tag with no values alone' {
-        $r = InModuleScope PwshMusicTools { ConvertTo-TagYear -Value @() }
+        $r = InModuleScope PwshMusicTools { ConvertTo-TagYear -Value @() -FixYears -StripDates }
         $r.Changed | Should -BeFalse
     }
 }
@@ -69,26 +105,26 @@ Describe 'Update-AudioTag (mocked TagLib)' {
     }
 
     It 'checks only the audio files directly in a folder without -Recurse' {
-        Update-AudioTag -Path $album -Confirm:$false 6>$null | Out-Null
+        Update-AudioTag -FixYears -Path $album -Confirm:$false 6>$null | Out-Null
 
         Should -Invoke -ModuleName PwshMusicTools Get-AudioTagUpdate -Times 2 -Exactly
         Should -Invoke -ModuleName PwshMusicTools Get-AudioTagUpdate -Times 0 -ParameterFilter { $LiteralPath -like '*.jpg' -or $LiteralPath -like '*CD2*' }
     }
 
     It 'searches sub-folders with -Recurse' {
-        Update-AudioTag -Path $album -Recurse -Confirm:$false 6>$null | Out-Null
+        Update-AudioTag -FixYears -Path $album -Recurse -Confirm:$false 6>$null | Out-Null
 
         Should -Invoke -ModuleName PwshMusicTools Get-AudioTagUpdate -Times 3 -Exactly
     }
 
     It 'accepts files from the pipeline and checks each once' {
-        Get-Item -LiteralPath $a, $b, $a | Update-AudioTag -Confirm:$false 6>$null | Out-Null
+        Get-Item -LiteralPath $a, $b, $a | Update-AudioTag -FixYears -Confirm:$false 6>$null | Out-Null
 
         Should -Invoke -ModuleName PwshMusicTools Get-AudioTagUpdate -Times 2 -Exactly
     }
 
     It 'updates only files that need it and reports them' {
-        $r = @(Update-AudioTag -Path $album -Confirm:$false 6>$null)
+        $r = @(Update-AudioTag -FixYears -Path $album -Confirm:$false 6>$null)
 
         $r.Count       | Should -Be 1
         $r[0].Path     | Should -Be $a
@@ -97,8 +133,30 @@ Describe 'Update-AudioTag (mocked TagLib)' {
         $global:Updated | Should -Be @($a)
     }
 
+    It 'warns and does nothing when no fix switch is given' {
+        $w = Update-AudioTag -Path $album -Confirm:$false 3>&1 6>$null | Out-String
+
+        $w | Should -Match 'no fix was requested'
+        Should -Invoke -ModuleName PwshMusicTools Import-TagLibSharp -Times 0
+        Should -Invoke -ModuleName PwshMusicTools Get-AudioTagUpdate -Times 0
+    }
+
+    It 'passes -FixYears and -StripDates through to the check and the update' {
+        Update-AudioTag -Path $album -FixYears -StripDates -Confirm:$false 6>$null | Out-Null
+
+        Should -Invoke -ModuleName PwshMusicTools Get-AudioTagUpdate -Times 2 -Exactly -ParameterFilter { $FixYears -and $StripDates }
+        Should -Invoke -ModuleName PwshMusicTools Invoke-AudioTagUpdate -Times 1 -Exactly -ParameterFilter { $FixYears -and $StripDates }
+    }
+
+    It 'passes only the switches given' {
+        Update-AudioTag -Path $album -StripDates -Confirm:$false 6>$null | Out-Null
+
+        Should -Invoke -ModuleName PwshMusicTools Get-AudioTagUpdate -Times 0 -ParameterFilter { $FixYears }
+        Should -Invoke -ModuleName PwshMusicTools Get-AudioTagUpdate -Times 2 -Exactly -ParameterFilter { $StripDates }
+    }
+
     It 'does not touch ratings unless -RemoveRating is given' {
-        Update-AudioTag -Path $album -Confirm:$false 6>$null | Out-Null
+        Update-AudioTag -FixYears -Path $album -Confirm:$false 6>$null | Out-Null
 
         Should -Invoke -ModuleName PwshMusicTools Get-AudioTagUpdate -Times 0 -ParameterFilter { $RemoveRating }
         Should -Invoke -ModuleName PwshMusicTools Invoke-AudioTagUpdate -Times 0 -ParameterFilter { $RemoveRating }
@@ -112,7 +170,7 @@ Describe 'Update-AudioTag (mocked TagLib)' {
     }
 
     It 'changes nothing under -WhatIf' {
-        $r = @(Update-AudioTag -Path $album -WhatIf 6>$null)
+        $r = @(Update-AudioTag -FixYears -Path $album -WhatIf 6>$null)
 
         $r.Count       | Should -Be 1
         $r[0].Updated | Should -BeFalse
@@ -132,7 +190,7 @@ Describe 'Update-AudioTag (mocked TagLib)' {
     It 'changes nothing when the prompt is declined' {
         Mock -ModuleName PwshMusicTools Confirm-ShouldProcess { $false }
 
-        $r = @(Update-AudioTag -Path $album 6>$null)
+        $r = @(Update-AudioTag -FixYears -Path $album 6>$null)
 
         $r[0].Updated | Should -BeFalse
         Should -Invoke -ModuleName PwshMusicTools Invoke-AudioTagUpdate -Times 0
@@ -143,7 +201,7 @@ Describe 'Update-AudioTag (mocked TagLib)' {
         $empty = Join-Path $root 'Empty'
         New-Item -ItemType Directory -Path $empty | Out-Null
 
-        Update-AudioTag -Path $empty 6>$null | Out-Null
+        Update-AudioTag -FixYears -Path $empty 6>$null | Out-Null
 
         Should -Invoke -ModuleName PwshMusicTools Import-TagLibSharp -Times 0
         Should -Invoke -ModuleName PwshMusicTools Confirm-ShouldProcess -Times 0
@@ -153,7 +211,7 @@ Describe 'Update-AudioTag (mocked TagLib)' {
         Mock -ModuleName PwshMusicTools Get-AudioTagUpdate { }
         Mock -ModuleName PwshMusicTools Confirm-ShouldProcess { $true }
 
-        $out = Update-AudioTag -Path $album 6>&1 | Out-String
+        $out = Update-AudioTag -FixYears -Path $album 6>&1 | Out-String
 
         Should -Invoke -ModuleName PwshMusicTools Confirm-ShouldProcess -Times 0
         $out | Should -Match 'nothing to fix'
@@ -166,7 +224,7 @@ Describe 'Update-AudioTag (mocked TagLib)' {
         }
         Mock -ModuleName PwshMusicTools Invoke-AudioTagUpdate { throw 'locked' }
 
-        $out = @(Update-AudioTag -Path $album -Confirm:$false 3>&1 6>$null)
+        $out = @(Update-AudioTag -FixYears -Path $album -Confirm:$false 3>&1 6>$null)
         $warn = @($out | Where-Object { $_ -is [System.Management.Automation.WarningRecord] })
         $r = @($out | Where-Object { $_ -isnot [System.Management.Automation.WarningRecord] })
 
@@ -176,7 +234,7 @@ Describe 'Update-AudioTag (mocked TagLib)' {
     }
 
     It 'writes an error for a missing path and still processes the rest' {
-        $out = @(Update-AudioTag -Path (Join-Path $root 'nope.flac'), $a -Confirm:$false -ErrorVariable err -ErrorAction SilentlyContinue 6>$null)
+        $out = @(Update-AudioTag -FixYears -Path (Join-Path $root 'nope.flac'), $a -Confirm:$false -ErrorVariable err -ErrorAction SilentlyContinue 6>$null)
 
         $err.Count | Should -BeGreaterThan 0
         $out.Count | Should -Be 1
@@ -230,7 +288,7 @@ Describe 'Update-AudioTag on real files' -Skip:(-not $tagLibCached) {
             $f.Save()
         } finally { $f.Dispose() }
 
-        $r = @(Update-AudioTag -Path $path -Confirm:$false 6>$null)
+        $r = @(Update-AudioTag -Path $path -FixYears -Confirm:$false 6>$null)
         $r[0].Changes.Count | Should -Be 2
 
         $f = [TagLib.File]::Create($path)
@@ -263,8 +321,12 @@ Describe 'Update-AudioTag on real files' -Skip:(-not $tagLibCached) {
             $f.Save()
         } finally { $f.Dispose() }
 
-        $r = @(Update-AudioTag -Path $path -Confirm:$false 6>$null)
-        $r[0].Changes.Count | Should -Be 2
+        # -FixYears alone leaves the date in TDRC and fixes TDOR.
+        $r = @(Update-AudioTag -Path $path -FixYears -Confirm:$false 6>$null)
+        $r[0].Changes | Should -Be @("ID3v2 TDOR: '1979/1991' -> '1979'")
+
+        $r = @(Update-AudioTag -Path $path -StripDates -Confirm:$false 6>$null)
+        $r[0].Changes | Should -Be @("ID3v2 TDRC: '01-1991' -> '1991'")
 
         $f = [TagLib.File]::Create($path)
         try {
