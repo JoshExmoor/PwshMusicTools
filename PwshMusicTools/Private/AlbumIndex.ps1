@@ -102,7 +102,8 @@ function New-AlbumTable {
         Root, AncestorNames (every folder between Root and the album), Artist
         (the folder directly above the album, blank at depth 1), LeadingYear
         ([int] or $null), DiscSplit, Prefixed (flat folder numbered 101, 102 ..
-        201 ...), Count, and Tracks: parallel arrays Disc, Track, Title, Key.
+        201 ...), Count, and Tracks: parallel arrays Disc, Track, Title, Key and
+        File (the full path of each audio file).
         Per-track (disc, track): disc sub-folders -> (folder number, track);
         flat disc-prefixed -> (floor(v/100), v%100); otherwise (1, v).
     #>
@@ -114,6 +115,7 @@ function New-AlbumTable {
     $cmp = [System.StringComparer]::OrdinalIgnoreCase
     $groups = [System.Collections.Generic.Dictionary[string, System.Collections.Generic.List[string]]]::new($cmp)
     $discs = [System.Collections.Generic.Dictionary[string, System.Collections.Generic.List[int]]]::new($cmp)
+    $fullPaths = [System.Collections.Generic.Dictionary[string, System.Collections.Generic.List[string]]]::new($cmp)
     for ($i = 0; $i -lt $Files.Name.Count; $i++) {
         $dir = $Files.Dir[$i]
         $albumDir = $dir
@@ -133,9 +135,11 @@ function New-AlbumTable {
             $list = [System.Collections.Generic.List[string]]::new()
             $groups[$albumDir] = $list
             $discs[$albumDir] = [System.Collections.Generic.List[int]]::new()
+            $fullPaths[$albumDir] = [System.Collections.Generic.List[string]]::new()
         }
         $list.Add($Files.Name[$i])
         $discs[$albumDir].Add($disc)
+        $fullPaths[$albumDir].Add([System.IO.Path]::Combine($dir, $Files.Name[$i]))
     }
     $albums = [System.Collections.Generic.List[object]]::new()
     foreach ($path in @($groups.Keys | Sort-Object)) {
@@ -198,7 +202,7 @@ function New-AlbumTable {
                 DiscSplit     = $split
                 Prefixed      = $prefixed
                 Count         = $n
-                Tracks        = [pscustomobject][ordered]@{ Disc = $disc; Track = $track; Title = $titles; Key = $keys }
+                Tracks        = [pscustomobject][ordered]@{ Disc = $disc; Track = $track; Title = $titles; Key = $keys; File = $fullPaths[$path].ToArray() }
             })
     }
     return [object[]]$albums.ToArray()
