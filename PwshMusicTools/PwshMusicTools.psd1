@@ -30,6 +30,7 @@
         'Find-SimilarDirectory'
         'Find-MixedAudioDirectory'
         'Find-SourceTrack'
+        'Invoke-TrackReencode'
         'Import-M3U'
         'Export-M3U'
         'Convert-M3UPath'
