@@ -31,6 +31,11 @@ Opus checks:
 Files with problems are listed with each problem, plus the vendor string and
 ENCODER tag from the file's tags, which name the software that made it.
 
+orphaned-data, sequence-gap and missing-audio right after the tags are usually
+the Tag&Rename bug (a tag edit that grew the tags overwrote the start of the
+first audio page); update_audio_tag.py --fix-ogg repairs it without re-encoding
+when the audio page's checksum confirms the repair, and says when it cannot.
+
 Examples:
     python check_ogg.py "E:\\Music"
     python check_ogg.py "E:\\Music" --csv ogg-report.csv --show-progress

@@ -37,10 +37,19 @@ Cleans up audio file tags. Each fix is opt-in; give at least one option.
       WMA WM/SharedUserRating; MP4 rate atom and ----:com.apple.iTunes:RATING.
 
   Broken Ogg pages (--fix-ogg)
-      Repairs Ogg/Opus files that TagLib# saved with a header page missing its
-      end-of-packet segment, which TagLib# can then no longer read ("Value
-      cannot be null. (Parameter 'data')"). Only that page changes; the audio
-      is untouched.
+      Repairs two kinds of damage to the pages before the audio, without
+      touching the audio:
+      * Tag&Rename: after an edit that made the tags larger than the space
+        they had (dBpoweramp's files have none), the tag page has bogus
+        segment values and its end overwrote the start of the first audio
+        page, so players skip about a second ("Unsupported huge granule pos
+        -1", "Error parsing the packet header"). The bogus values are removed
+        and the overwritten bytes restored, only when the audio page's own
+        checksum then matches; otherwise the file is reported for re-encoding.
+      * TagLib#: a header page missing its end-of-packet segment, which TagLib#
+        can then no longer read ("Value cannot be null. (Parameter 'data')").
+      A repaired file is written through a temporary file and must pass
+      check_ogg.py's checks (when check_ogg.py is next to this script).
 
 Previews by default; add --apply to change files. Only files that need a fix
 are rewritten. ID3v2 tags are saved in their own version (v2.3 or v2.4), and
@@ -56,8 +65,10 @@ import datetime
 import io
 import os
 import re
+import struct
 import sys
 import time
+import zlib
 from concurrent.futures import ProcessPoolExecutor
 
 import mutagen
@@ -372,6 +383,161 @@ def repair_ogg_pages(path, offsets):
     return fixed
 
 
+# ------------------------------------- Tag&Rename tag-page overrun repair ---
+#
+# When an edit makes an Opus file's tag packet larger than the space it had
+# (dBpoweramp writes it with no padding), Tag&Rename rewrites the last tag page
+# with two mistakes: bogus segment values after the end of the tag packet, and
+# a page one byte longer per bogus value than it allowed for, so the end of the
+# tag data overwrites the first bytes of the next page's header ('OggS'). The
+# rest of the file is shifted correctly, so the next page is intact apart from
+# those bytes. The repair drops the bogus values, restores the overwritten
+# bytes (every page header starts 'OggS' + version 0) and is only used when the
+# next page's checksum then matches.
+
+_BITSWAP = bytes(int('{:08b}'.format(i)[::-1], 2) for i in range(256))
+PAGE_START = b'OggS\x00'      # capture pattern + stream structure version, the same in every page
+HEAD_BYTES = 1 << 20          # read this much to look for the damage (tags + the next page)
+
+
+def ogg_crc(page):
+    """The 4 checksum bytes as stored in a page (checksum field zeroed in `page`)."""
+    c = (~zlib.crc32(page.translate(_BITSWAP), 0xFFFFFFFF)) & 0xFFFFFFFF
+    return c.to_bytes(4, 'big').translate(_BITSWAP)
+
+
+def page_crc_ok(page):
+    p = bytearray(page)
+    stored = bytes(p[22:26])
+    p[22:26] = b'\0\0\0\0'
+    return ogg_crc(bytes(p)) == stored
+
+
+def find_tag_page_overrun(data, complete=True):
+    """Look for the Tag&Rename damage in the start of an Opus file. None when
+    the file does not show it; otherwise a dict with tag_page (offset), bogus
+    (number of bogus segment values), next_page (where the next page really
+    starts), repairable, reason (why not), and, when repairable, new_page (the
+    corrected tag page). With complete=False, `data` is only the start of the
+    file, and 'more' is returned when it ends before the answer is known."""
+    more = None if complete else 'more'
+    if len(data) < 28 or data[:4] != b'OggS' or not data[5] & 0x02:
+        return None
+    n0 = data[26]
+    if data[27 + n0:27 + n0 + 8] != b'OpusHead':
+        return None
+    pos = 27 + n0 + sum(data[27:27 + n0])
+    while True:                                   # pages holding the tag packet
+        if pos + 27 + 255 > len(data) and not complete:
+            return more
+        if pos + 27 > len(data) or data[pos:pos + 4] != b'OggS':
+            return None
+        n = data[pos + 26]
+        lacing = data[pos + 27:pos + 27 + n]
+        if len(lacing) < n:
+            return None
+        end = next((i for i, L in enumerate(lacing) if L < 255), None)
+        if end is not None:
+            break
+        pos += 27 + n + sum(lacing)              # the tag packet goes on...
+        if pos + 6 <= len(data) and data[pos:pos + 4] == b'OggS' and not data[pos + 5] & 0x01:
+            return None                          # ...but the next page does not continue it: TagLib#'s bug, not this one
+    bogus = n - (end + 1)
+    if bogus == 0:
+        return None
+    if not complete and pos + 27 + n + sum(lacing) + 27 + 255 + 255 * 255 > len(data):
+        return more                              # the page after it may not be in `data`
+    if data[pos + 27 + n + sum(lacing):][:4] == b'OggS':
+        return None                              # a real page follows: audio shares the tag page, not this damage
+    tag_bytes = sum(lacing[:end + 1])
+    body = pos + 27 + n
+    next_page = pos + 27 + end + 1 + tag_bytes   # = body + tag_bytes - bogus
+    info = {'tag_page': pos, 'bogus': bogus, 'next_page': next_page, 'repairable': False, 'reason': None}
+    if bogus > len(PAGE_START):
+        info['reason'] = '%d bogus segment values, more of the next page header was overwritten than can be restored' % bogus
+        return info
+    nxt = PAGE_START[:bogus] + data[next_page + bogus:next_page + 27 + 255 + 255 * 255]
+    if len(nxt) < 27 or nxt[:4] != b'OggS':
+        info['reason'] = 'no page starts where the next page should be'
+        return info
+    size = 27 + nxt[26] + sum(nxt[27:27 + nxt[26]])
+    seq = struct.unpack('<I', data[pos + 18:pos + 22])[0]
+    if len(nxt) < size:
+        info['reason'] = 'the next page is cut short'
+    elif nxt[14:18] != data[pos + 14:pos + 18] or struct.unpack('<I', nxt[18:22])[0] != seq + 1:
+        info['reason'] = 'the page found there is not the next page of the stream'
+    elif not page_crc_ok(nxt[:size]):
+        info['reason'] = "the next page's checksum does not match after restoring its first %d byte(s)" % bogus
+    if info['reason']:
+        return info
+    page = bytearray(data[pos:pos + 27])
+    page[26] = end + 1                           # only the tag packet's segment values
+    page[6:14] = (0).to_bytes(8, 'little')       # header pages have granule position 0
+    page += lacing[:end + 1] + data[body:body + tag_bytes]
+    page[22:26] = b'\0\0\0\0'
+    page[22:26] = ogg_crc(bytes(page))
+    info.update(repairable=True, new_page=bytes(page))
+    return info
+
+
+def read_head(path):
+    with open(path, 'rb') as fh:
+        return fh.read(HEAD_BYTES)
+
+
+def check_overrun(path):
+    """find_tag_page_overrun for a file, reading more than HEAD_BYTES only when
+    its tags run past them."""
+    head = read_head(path)
+    info = find_tag_page_overrun(head, complete=len(head) < HEAD_BYTES)
+    if info == 'more':
+        with open(path, 'rb') as fh:
+            info = find_tag_page_overrun(fh.read())
+    return info
+
+
+_CHECKER = []
+
+
+def structure_checker():
+    """check_ogg.check_file when check_ogg.py is next to this script, else None."""
+    if not _CHECKER:
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'check_ogg.py')
+        mod = None
+        if os.path.isfile(path):
+            import importlib.util
+            spec = importlib.util.spec_from_file_location('check_ogg', path)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+        _CHECKER.append(mod.check_file if mod else None)
+    return _CHECKER[0]
+
+
+def repair_overrun(path, info):
+    """Write the repaired file through a temporary file, replacing the original
+    only when the repaired file passes check_ogg.py's checks (when available)."""
+    with open(path, 'rb') as fh:
+        data = fh.read()
+    fixed = (data[:info['tag_page']] + info['new_page'] +
+             PAGE_START[:info['bogus']] + data[info['next_page'] + info['bogus']:])
+    if len(fixed) != len(data):
+        raise RuntimeError('repair would change the file length; left unchanged')
+    tmp = path + '.oggfix.tmp'
+    try:
+        with open(tmp, 'wb') as fh:
+            fh.write(fixed)
+        check = structure_checker()
+        if check:
+            _, _, problems, error = check(tmp)
+            if error or problems:
+                raise RuntimeError('the repaired file still fails checks (%s); left unchanged'
+                                   % (error or '; '.join('%s: %s' % p for p in problems[:3])))
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+
+
 # ------------------------------------------------------------ driver --------
 
 def process_file(path, opts):
@@ -379,6 +545,17 @@ def process_file(path, opts):
     try:
         ogg_changes = []
         if opts.fix_ogg:
+            overrun = check_overrun(path)
+            if overrun and not overrun['repairable']:
+                return path, None, ('tag page at byte %d was damaged by Tag&Rename but cannot be repaired: %s. '
+                                    'Re-encode this file.' % (overrun['tag_page'], overrun['reason']))
+            if overrun:
+                ogg_changes.append(
+                    'Ogg: tag page at byte %d has %d bogus segment value(s) and overwrote the start of the next page '
+                    '(Tag&Rename bug) -> remove them and restore %d byte(s); the next page\'s checksum confirms it'
+                    % (overrun['tag_page'], overrun['bogus'], overrun['bogus']))
+                if opts.apply:
+                    repair_overrun(path, overrun)    # before anything else reads or writes the file
             broken = find_broken_ogg_pages(path)
             if broken:
                 ogg_changes = ['Ogg: header page at byte %d is missing its end-of-packet segment '
@@ -434,7 +611,8 @@ def main(argv=None):
                     help="replace dates in year tags with their year ('1991-05-12' -> '1991')")
     ap.add_argument('--remove-rating', action='store_true', help='strip song ratings')
     ap.add_argument('--fix-ogg', action='store_true',
-                    help='repair Ogg/Opus files broken by TagLib# (missing end-of-packet segment)')
+                    help='repair Opus tag pages damaged by Tag&Rename (tag page overrun) or TagLib# '
+                         '(missing end-of-packet segment)')
     ap.add_argument('--apply', action='store_true', help='change the files (default: preview only)')
     # One process by default: on Windows each worker must start Python and
     # import mutagen, which cost more than it saved in testing.
